@@ -24,13 +24,13 @@ async function joinGame() {
     setLoading(true, '🔗 Connecting to game...');
 
     try {
+        const user = await ensureAnonymousAuth();
         const gameRef = db.collection('games').doc(pin);
         const gameDoc = await gameRef.get();
 
         if (!gameDoc.exists) return joinError('Game not found! Check the PIN and try again.');
         if (gameDoc.data().status === 'ended') return joinError('This game has already ended.');
 
-        const user = await ensureAnonymousAuth();
         myStudentId = user.uid;
         currentGameRef = gameRef;
         currentPin = pin;
@@ -88,6 +88,7 @@ async function joinGame() {
                 if (!hasAnsweredCurrent && qd.innerHTML) {
                     fb.innerHTML = '<div class="feedback-wrong">⏰ Time\'s up! Wait for the next question.</div>';
                 }
+                showReveal(data.index);
                 return;
             }
 
@@ -193,61 +194,54 @@ function startStudentTimer(expiry) {
     studentTimerInterval = setInterval(tick, 200);
 }
 
+async function showReveal(idx) {
+    try {
+        const snap = await currentGameRef.collection('reveals').doc(String(idx)).get();
+        if (!snap.exists) return;
+        const r = snap.data();
+        document.querySelectorAll('.option').forEach(el => { if (parseInt(el.dataset.ans) === r.correct) el.classList.add('correct'); });
+        document.querySelectorAll('.tf-opt').forEach(el => { if ((el.dataset.ans === 'true') === r.correct) el.classList.add('correct'); });
+        document.getElementById('feedback').innerHTML += `<div class="status mt-10">✔ Correct answer: <strong>${escapeHtml(r.correctText)}</strong></div>`;
+    } catch (e) { console.error('Reveal error:', e); }
+}
+
 async function submitAnswer(answer, q, qIdx, expiry) {
-    // FIX: no answers after time is up
     if (Date.now() > expiry.getTime()) {
         showToast("Time's up!", 'error');
         canAnswer = false;
         return;
     }
 
-    const isCorrect = validateAnswer(q, answer);
-    const timeLeft = Math.max(0, (expiry.getTime() - Date.now()) / 1000);
-    const points = calcPoints(q, timeLeft, isCorrect);
+    // Lock the screen
+    document.querySelectorAll('.option, .tf-opt').forEach(el => el.style.pointerEvents = 'none');
+    ['submitAnsBtn', 'fbInput', 'numInput'].forEach(id => { const el = document.getElementById(id); if (el) el.disabled = true; });
 
     const feedback = document.getElementById('feedback');
-    feedback.innerHTML = isCorrect
-        ? `<div class="feedback-correct">✅ CORRECT! +${points} points!</div>`
-        : `<div class="feedback-wrong">❌ Wrong! The correct answer was: <strong>${escapeHtml(String(getCorrectAnswerText(q)))}</strong></div>`;
+    feedback.innerHTML = '<div class="status">📨 Answer sent! Checking...</div>';
 
-    document.querySelectorAll('.option, .tf-opt').forEach(el => {
-        el.style.pointerEvents = 'none';
-        const ans = q.type === 'mc' ? parseInt(el.dataset.ans) : el.dataset.ans === 'true';
-        if (ans === q.correct) el.classList.add('correct');
-        else if (ans === answer && !isCorrect) el.classList.add('wrong');
-    });
-    ['submitAnsBtn', 'fbInput', 'numInput'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.disabled = true;
+    // The host grades the answer and sends back the result
+    const id = `${qIdx}_${myStudentId}`;
+    if (unsubResult) unsubResult();
+    unsubResult = currentGameRef.collection('results').doc(id).onSnapshot((doc) => {
+        if (!doc.exists) return;
+        const r = doc.data();
+        feedback.innerHTML = r.correct
+            ? `<div class="feedback-correct">✅ CORRECT! +${r.points} points!</div>`
+            : '<div class="feedback-wrong">❌ Wrong answer</div>';
     });
 
     try {
-        const playerRef = currentGameRef.collection('players').doc(myStudentId);
-        await playerRef.collection('answers').doc(`q${qIdx}`).set({
-            answer, correct: isCorrect, points,
-            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+        await currentGameRef.collection('answers').doc(id).set({
+            uid: myStudentId,
+            qid: String(qIdx),
+            answer,
+            submittedAt: firebase.firestore.FieldValue.serverTimestamp()
         });
-        // FIX: increment is safe even if two writes happen close together
-        await playerRef.update({ score: firebase.firestore.FieldValue.increment(points) });
     } catch (err) {
         console.error('Submit error:', err);
-        showToast('Failed to save answer', 'error');
+        feedback.innerHTML = '<div class="feedback-wrong">⏰ Too late, your answer was not accepted.</div>';
+        canAnswer = false;
     }
-}
-
-function validateAnswer(q, a) {
-    if (q.type === 'mc') return a === q.correct;
-    if (q.type === 'tf') return String(a) === String(q.correct);
-    if (q.type === 'fb') return String(a).toLowerCase().trim() === String(q.correct).toLowerCase().trim();
-    if (q.type === 'num') return Math.abs(parseFloat(a) - q.correct) <= 0.01;
-    return false;
-}
-
-function calcPoints(q, timeLeft, correct) {
-    if (!correct) return 0;
-    const bonus = Math.floor((timeLeft / 15) * 50);
-    const mult = { easy: 1, medium: 1.5, hard: 2 };
-    return Math.floor((q.points + bonus) * (mult[q.difficulty] || 1));
 }
 
 async function showResults() {
