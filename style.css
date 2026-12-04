@@ -561,3 +561,9 @@ select.input {
     .pin-box strong { font-size: 1.5rem; letter-spacing: 3px; }
     .tf-group { flex-direction: column; }
 }
+/* ===== ADD AT THE END OF YOUR style.css ===== */
+.badge { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 0.75rem; font-weight: 600; border: 1px solid transparent; }
+.badge-mc  { background: rgba(102,126,234,0.2); color: #a5b4fc; border-color: rgba(102,126,234,0.4); }
+.badge-tf  { background: rgba(17,153,142,0.2);  color: #5eead4; border-color: rgba(17,153,142,0.4); }
+.badge-fb  { background: rgba(240,147,251,0.2); color: #f5d0fe; border-color: rgba(240,147,251,0.4); }
+.badge-num { background: rgba(79,172,254,0.2);  color: #bae6fd; border-color: rgba(79,172,254,0.4); }
