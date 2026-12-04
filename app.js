@@ -2,6 +2,14 @@
 // Each action shows/hides its own loading screen, so no setLoading() here.
 
 document.addEventListener('DOMContentLoaded', () => {
+    // Also stop the new secure-mode listeners when leaving a game
+    const baseCleanup = window.cleanupListeners;
+    window.cleanupListeners = function () {
+        if (unsubAnswers) { unsubAnswers(); unsubAnswers = null; }
+        if (unsubResult) { unsubResult(); unsubResult = null; }
+        baseCleanup();
+    };
+
     init3D();
 
     // Navigation
