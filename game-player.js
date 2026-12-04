@@ -1,30 +1,25 @@
-// ==================== GAME PLAYER MODULE - COMPLETE FIXED ====================
-
+// ==================== GAME PLAYER MODULE ====================
 let myStudentId = null;
 let canAnswer = true;
 let hasAnsweredCurrent = false;
 let studentTimerInterval = null;
 let lastQuestionVersion = null;
 
+const WAIT_HTML = (msg) => `<div class="text-center" style="color: var(--text-secondary); padding: 40px;">${msg}</div>`;
+
+function joinError(msg) {
+    const el = document.getElementById('joinError');
+    el.innerHTML = msg;
+    el.classList.remove('hidden');
+}
+
 async function joinGame() {
     const name = document.getElementById('studentName').value.trim();
     const pin = document.getElementById('gamePinStudent').value.trim();
+    document.getElementById('joinError').classList.add('hidden');
 
-    const errorEl = document.getElementById('joinError');
-    errorEl.classList.add('hidden');
-    errorEl.innerHTML = '';
-
-    if (!name || !pin) {
-        errorEl.classList.remove('hidden');
-        errorEl.innerHTML = 'Please enter your name and game PIN';
-        return;
-    }
-
-    if (pin.length !== 6 || !/^\d{6}$/.test(pin)) {
-        errorEl.classList.remove('hidden');
-        errorEl.innerHTML = 'PIN must be exactly 6 digits';
-        return;
-    }
+    if (!name || !pin) return joinError('Please enter your name and game PIN');
+    if (!/^\d{6}$/.test(pin)) return joinError('PIN must be exactly 6 digits');
 
     setLoading(true, '🔗 Connecting to game...');
 
@@ -32,28 +27,16 @@ async function joinGame() {
         const gameRef = db.collection('games').doc(pin);
         const gameDoc = await gameRef.get();
 
-        if (!gameDoc.exists) {
-            errorEl.classList.remove('hidden');
-            errorEl.innerHTML = 'Game not found! Check the PIN and try again.';
-            setLoading(false);
-            return;
-        }
+        if (!gameDoc.exists) return joinError('Game not found! Check the PIN and try again.');
+        if (gameDoc.data().status === 'ended') return joinError('This game has already ended.');
 
-        const gameData = gameDoc.data();
-        if (gameData.status === 'ended') {
-            errorEl.classList.remove('hidden');
-            errorEl.innerHTML = 'This game has already ended.';
-            setLoading(false);
-            return;
-        }
-
-        const user = await auth.signInAnonymously();
-        myStudentId = user.user.uid;
+        const user = await ensureAnonymousAuth();
+        myStudentId = user.uid;
         currentGameRef = gameRef;
         currentPin = pin;
 
         await gameRef.collection('players').doc(myStudentId).set({
-            name: name,
+            name,
             score: 0,
             joinedAt: firebase.firestore.FieldValue.serverTimestamp()
         });
@@ -63,286 +46,199 @@ async function joinGame() {
         document.getElementById('studentNameDisplay').innerText = name;
         document.getElementById('pinDisplay').innerText = pin;
         document.getElementById('scoreDisplay').innerText = '0';
-
-        // Reset version tracker
         lastQuestionVersion = null;
 
-        // Listen to game status
         unsubGame = gameRef.onSnapshot((doc) => {
             if (!doc.exists) return;
-            const data = doc.data();
-            console.log('Game status:', data.status);
-
-            if (data.status === 'waiting') {
-                hide('quizArea');
-                show('waitingArea');
-                hide('resultsArea');
-            } else if (data.status === 'active') {
-                hide('waitingArea');
-                show('quizArea');
-                hide('resultsArea');
-            } else if (data.status === 'ended') {
-                hide('quizArea');
-                hide('waitingArea');
+            const status = doc.data().status;
+            if (status === 'waiting') {
+                hide('quizArea'); show('waitingArea'); hide('resultsArea');
+            } else if (status === 'active') {
+                hide('waitingArea'); show('quizArea'); hide('resultsArea');
+            } else if (status === 'ended') {
+                hide('quizArea'); hide('waitingArea');
                 showResults();
             }
         });
 
-        // CRITICAL FIX: Enhanced question listener with version tracking
         unsubQuestion = gameRef.collection('activeQuestion').doc('current').onSnapshot((snap) => {
-            console.log('📡 Question sync received:', snap.exists ? 'YES' : 'NO');
-            
             const qd = document.getElementById('questionDisplay');
             const fb = document.getElementById('feedback');
             const timerDiv = document.getElementById('timer');
 
             if (!snap.exists) {
-                if (qd) qd.innerHTML = '<div class="text-center" style="color: var(--text-secondary); padding: 40px;">⏳ Waiting for question...</div>';
-                if (timerDiv) timerDiv.innerText = '15';
-                if (fb) fb.innerHTML = '';
+                qd.innerHTML = WAIT_HTML('⏳ Waiting for question...');
+                timerDiv.innerText = '15';
+                fb.innerHTML = '';
                 lastQuestionVersion = null;
                 return;
             }
 
-            const questionData = snap.data();
+            const data = snap.data();
 
-            // CRITICAL: Version check to detect new questions
-            const currentVersion = questionData.version;
-            if (currentVersion && currentVersion === lastQuestionVersion) {
-                console.log('⚠️ Same question version, ignoring duplicate sync');
-                return;
-            }
-            
-            if (currentVersion) {
-                lastQuestionVersion = currentVersion;
-                console.log('✅ New question detected! Version:', currentVersion);
-            }
-
-            // Check if question is still active
-            if (!questionData.isActive) {
-                if (qd) qd.innerHTML = '<div class="text-center" style="color: var(--text-secondary); padding: 40px;">⏳ Getting next question ready...</div>';
-                if (timerDiv) timerDiv.innerText = '15';
-                if (fb) fb.innerHTML = '';
+            // FIX: handle "question closed" BEFORE the duplicate-version check
+            if (!data.isActive) {
+                canAnswer = false;
+                if (studentTimerInterval) { clearInterval(studentTimerInterval); studentTimerInterval = null; }
+                timerDiv.innerText = '0';
+                document.querySelectorAll('.option, .tf-opt').forEach(el => el.style.pointerEvents = 'none');
+                const btn = document.getElementById('submitAnsBtn'); if (btn) btn.disabled = true;
+                const fbIn = document.getElementById('fbInput'); if (fbIn) fbIn.disabled = true;
+                const numIn = document.getElementById('numInput'); if (numIn) numIn.disabled = true;
+                if (!hasAnsweredCurrent && qd.innerHTML) {
+                    fb.innerHTML = '<div class="feedback-wrong">⏰ Time\'s up! Wait for the next question.</div>';
+                }
                 return;
             }
 
-            // SYNC POINT: Question received immediately
+            if (data.version && data.version === lastQuestionVersion) return; // same question, ignore
+            lastQuestionVersion = data.version || null;
+
             canAnswer = true;
             hasAnsweredCurrent = false;
 
-            const question = questionData.question;
-            const expiry = questionData.expiresAt.toDate();
-            const qIdx = questionData.index;
+            const question = data.question;
+            const expiry = data.expiresAt.toDate();
+            const qIdx = data.index;
 
-            console.log('✅ Rendering question for student:', question.text);
-
-            // Clear feedback
-            if (fb) fb.innerHTML = '';
-            if (timerDiv) {
-                timerDiv.innerText = '15';
-                timerDiv.classList.remove('timer-warning');
-            }
-
-            // Render question
+            fb.innerHTML = '';
             renderStudentQuestion(question);
             startStudentTimer(expiry);
 
-            // Attach answer listener
             attachAnswerListener(question, async (answer) => {
-                console.log('📝 Student answer:', answer);
                 if (canAnswer && !hasAnsweredCurrent) {
                     hasAnsweredCurrent = true;
                     canAnswer = false;
                     await submitAnswer(answer, question, qIdx, expiry);
                 }
             });
+        }, (error) => console.error('Question listener error:', error));
 
-        }, (error) => {
-            console.error('Question listener error:', error);
-        });
-
-        // Listen to score updates
         unsubScore = gameRef.collection('players').doc(myStudentId).onSnapshot((doc) => {
-            if (doc.exists) {
-                document.getElementById('scoreDisplay').innerText = doc.data()?.score || 0;
-            }
+            if (doc.exists) document.getElementById('scoreDisplay').innerText = doc.data().score || 0;
         });
 
         showToast(`✅ Connected to game ${pin}!`, 'success');
-        setLoading(false);
-
     } catch (err) {
-        errorEl.classList.remove('hidden');
-        errorEl.innerHTML = 'Failed to join: ' + err.message;
+        joinError('Failed to join: ' + err.message);
         console.error(err);
+    } finally {
         setLoading(false);
     }
 }
 
 function renderStudentQuestion(q) {
     const qd = document.getElementById('questionDisplay');
-    const fb = document.getElementById('feedback');
     const timerDiv = document.getElementById('timer');
-
-    if (fb) fb.innerHTML = '';
-    if (timerDiv) {
-        timerDiv.innerText = '15';
-        timerDiv.classList.remove('timer-warning');
-    }
-
-    if (!qd) return;
+    timerDiv.innerText = '15';
+    timerDiv.classList.remove('timer-warning');
+    const title = `<h2 style="margin-bottom: 20px;">${escapeHtml(q.text)}</h2>`;
 
     if (q.type === 'mc') {
-        qd.innerHTML = `
-            <h2 style="margin-bottom: 20px;">${escapeHtml(q.text)}</h2>
-            <div class="options">
-                ${q.options.map((opt, i) => `<div class="option" data-ans="${i}">${String.fromCharCode(65+i)}. ${escapeHtml(opt)}</div>`).join('')}
-            </div>
-        `;
+        qd.innerHTML = title + `<div class="options">${q.options.map((opt, i) =>
+            `<div class="option" data-ans="${i}">${String.fromCharCode(65 + i)}. ${escapeHtml(opt)}</div>`).join('')}</div>`;
     } else if (q.type === 'tf') {
-        qd.innerHTML = `
-            <h2 style="margin-bottom: 20px;">${escapeHtml(q.text)}</h2>
-            <div class="tf-group">
-                <div class="tf-opt true" data-ans="true">✅ TRUE</div>
-                <div class="tf-opt false" data-ans="false">❌ FALSE</div>
-            </div>
-        `;
-    } else if (q.type === 'fb') {
-        qd.innerHTML = `
-            <h2 style="margin-bottom: 20px;">${escapeHtml(q.text)}</h2>
-            <div class="options">
-                <input type="text" id="fbInput" class="blank-input" placeholder="Type your answer..." style="margin-bottom: 15px;">
-                <button id="submitAnsBtn" class="btn btn-primary btn-block">Submit Answer</button>
-            </div>
-        `;
-    } else if (q.type === 'num') {
-        qd.innerHTML = `
-            <h2 style="margin-bottom: 20px;">${escapeHtml(q.text)}</h2>
-            <div class="options">
-                <input type="number" id="numInput" class="blank-input" placeholder="Enter your answer..." style="margin-bottom: 15px;">
-                <button id="submitAnsBtn" class="btn btn-primary btn-block">Submit Answer</button>
-            </div>
-        `;
+        qd.innerHTML = title + `<div class="tf-group">
+            <div class="tf-opt true" data-ans="true">✅ TRUE</div>
+            <div class="tf-opt false" data-ans="false">❌ FALSE</div></div>`;
+    } else if (q.type === 'fb' || q.type === 'num') {
+        const id = q.type === 'fb' ? 'fbInput' : 'numInput';
+        const type = q.type === 'fb' ? 'text' : 'number';
+        qd.innerHTML = title + `<div class="options">
+            <input type="${type}" ${type === 'number' ? 'step="any"' : ''} id="${id}" class="blank-input" placeholder="Type your answer..." style="margin-bottom: 15px;">
+            <button id="submitAnsBtn" class="btn btn-primary btn-block">Submit Answer</button></div>`;
     }
 }
 
 function attachAnswerListener(q, handler) {
-    setTimeout(() => {
-        if (q.type === 'mc') {
-            document.querySelectorAll('.option').forEach(opt => {
-                opt.onclick = function() {
-                    const answer = parseInt(this.dataset.ans);
-                    handler(answer);
-                };
-            });
-        } else if (q.type === 'tf') {
-            document.querySelectorAll('.tf-opt').forEach(opt => {
-                opt.onclick = function() {
-                    const answer = this.dataset.ans === 'true';
-                    handler(answer);
-                };
-            });
-        } else {
-            const btn = document.getElementById('submitAnsBtn');
-            if (btn) {
-                btn.onclick = () => {
-                    const input = document.getElementById(q.type === 'fb' ? 'fbInput' : 'numInput');
-                    if (!input) return;
-                    let val = input.value;
-                    if (q.type === 'num') val = parseFloat(val);
-                    if (val || val === 0) {
-                        handler(val);
-                    } else {
-                        showToast('Please enter an answer', 'error');
-                    }
-                };
+    if (q.type === 'mc') {
+        document.querySelectorAll('.option').forEach(opt => {
+            opt.onclick = () => handler(parseInt(opt.dataset.ans));
+        });
+    } else if (q.type === 'tf') {
+        document.querySelectorAll('.tf-opt').forEach(opt => {
+            opt.onclick = () => handler(opt.dataset.ans === 'true');
+        });
+    } else {
+        const btn = document.getElementById('submitAnsBtn');
+        if (!btn) return;
+        btn.onclick = () => {
+            const input = document.getElementById(q.type === 'fb' ? 'fbInput' : 'numInput');
+            if (!input) return;
+            const val = q.type === 'num' ? parseFloat(input.value) : input.value.trim();
+            if (q.type === 'num' ? !isNaN(val) : val !== '') {
+                handler(val);
+            } else {
+                showToast('Please enter an answer', 'error');
             }
-        }
-    }, 150);
+        };
+    }
 }
 
 function startStudentTimer(expiry) {
-    if (studentTimerInterval) {
-        clearInterval(studentTimerInterval);
-        studentTimerInterval = null;
-    }
-    
+    if (studentTimerInterval) { clearInterval(studentTimerInterval); studentTimerInterval = null; }
     const timerDiv = document.getElementById('timer');
-    if (timerDiv) timerDiv.classList.remove('timer-warning');
+    timerDiv.classList.remove('timer-warning');
 
-    studentTimerInterval = setInterval(() => {
-        const remaining = Math.max(0, Math.floor((expiry.getTime() - Date.now()) / 1000));
-        
-        if (timerDiv) {
-            timerDiv.innerText = remaining;
-            if (remaining <= 5) {
-                timerDiv.classList.add('timer-warning');
-            } else {
-                timerDiv.classList.remove('timer-warning');
-            }
-        }
-
-        if (remaining <= 0) {
+    const tick = () => {
+        const remaining = Math.max(0, Math.ceil((expiry.getTime() - Date.now()) / 1000));
+        timerDiv.innerText = remaining;
+        timerDiv.classList.toggle('timer-warning', remaining <= 5 && remaining > 0);
+        if (remaining <= 0 && studentTimerInterval) {
             clearInterval(studentTimerInterval);
             studentTimerInterval = null;
-            if (timerDiv) timerDiv.innerText = '0';
         }
-    }, 200);
+    };
+    tick();
+    studentTimerInterval = setInterval(tick, 200);
 }
 
 async function submitAnswer(answer, q, qIdx, expiry) {
+    // FIX: no answers after time is up
+    if (Date.now() > expiry.getTime()) {
+        showToast("Time's up!", 'error');
+        canAnswer = false;
+        return;
+    }
+
     const isCorrect = validateAnswer(q, answer);
     const timeLeft = Math.max(0, (expiry.getTime() - Date.now()) / 1000);
     const points = calcPoints(q, timeLeft, isCorrect);
 
     const feedback = document.getElementById('feedback');
-    if (isCorrect) {
-        feedback.innerHTML = `<div class="feedback-correct">✅ CORRECT! +${points} points!</div>`;
-    } else {
-        feedback.innerHTML = `<div class="feedback-wrong">❌ Wrong! The correct answer was: <strong>${getCorrectAnswerText(q)}</strong></div>`;
-    }
+    feedback.innerHTML = isCorrect
+        ? `<div class="feedback-correct">✅ CORRECT! +${points} points!</div>`
+        : `<div class="feedback-wrong">❌ Wrong! The correct answer was: <strong>${escapeHtml(String(getCorrectAnswerText(q)))}</strong></div>`;
+
+    document.querySelectorAll('.option, .tf-opt').forEach(el => {
+        el.style.pointerEvents = 'none';
+        const ans = q.type === 'mc' ? parseInt(el.dataset.ans) : el.dataset.ans === 'true';
+        if (ans === q.correct) el.classList.add('correct');
+        else if (ans === answer && !isCorrect) el.classList.add('wrong');
+    });
+    ['submitAnsBtn', 'fbInput', 'numInput'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = true;
+    });
 
     try {
-        await currentGameRef.collection('players').doc(myStudentId).collection('answers').doc(`q${qIdx}`).set({
-            answer: answer,
-            correct: isCorrect,
-            points: points,
+        const playerRef = currentGameRef.collection('players').doc(myStudentId);
+        await playerRef.collection('answers').doc(`q${qIdx}`).set({
+            answer, correct: isCorrect, points,
             timestamp: firebase.firestore.FieldValue.serverTimestamp()
         });
-
-        const playerDoc = await currentGameRef.collection('players').doc(myStudentId).get();
-        const newScore = (playerDoc.data()?.score || 0) + points;
-        await currentGameRef.collection('players').doc(myStudentId).update({ score: newScore });
-
-        document.querySelectorAll('.option, .tf-opt').forEach(el => {
-            el.style.pointerEvents = 'none';
-            const ans = q.type === 'mc' ? parseInt(el.dataset.ans) : el.dataset.ans === 'true';
-            if (ans === q.correct) el.classList.add('correct');
-            else if ((q.type === 'mc' && ans === answer) || (q.type === 'tf' && ans === answer)) {
-                if (!isCorrect) el.classList.add('wrong');
-            }
-        });
-
-        const btn = document.getElementById('submitAnsBtn');
-        if (btn) btn.disabled = true;
-
-        const fbInput = document.getElementById('fbInput');
-        if (fbInput) fbInput.disabled = true;
-        const numInput = document.getElementById('numInput');
-        if (numInput) numInput.disabled = true;
-
+        // FIX: increment is safe even if two writes happen close together
+        await playerRef.update({ score: firebase.firestore.FieldValue.increment(points) });
     } catch (err) {
         console.error('Submit error:', err);
-        showToast('Failed to submit answer', 'error');
-        canAnswer = true;
-        hasAnsweredCurrent = false;
+        showToast('Failed to save answer', 'error');
     }
 }
 
 function validateAnswer(q, a) {
     if (q.type === 'mc') return a === q.correct;
     if (q.type === 'tf') return String(a) === String(q.correct);
-    if (q.type === 'fb') return String(a).toLowerCase().trim() === String(q.correct).toLowerCase();
+    if (q.type === 'fb') return String(a).toLowerCase().trim() === String(q.correct).toLowerCase().trim();
     if (q.type === 'num') return Math.abs(parseFloat(a) - q.correct) <= 0.01;
     return false;
 }
@@ -359,58 +255,50 @@ async function showResults() {
     setLoading(true, 'Loading results...');
 
     try {
-        const playersSnap = await currentGameRef.collection('players').orderBy('score', 'desc').get();
+        const snap = await currentGameRef.collection('players').orderBy('score', 'desc').get();
         const players = [];
         let rank = 0, myScore = 0;
 
-        playersSnap.forEach((doc, i) => {
+        // FIX: use docs.forEach so the index exists (was giving #NaN)
+        snap.docs.forEach((doc, i) => {
             const d = doc.data();
             players.push({ name: d.name, score: d.score || 0 });
-            if (doc.id === myStudentId) {
-                rank = i + 1;
-                myScore = d.score || 0;
-            }
+            if (doc.id === myStudentId) { rank = i + 1; myScore = d.score || 0; }
         });
 
-        const gameDoc = await currentGameRef.get();
-        const total = gameDoc.data()?.questions.length || 0;
-        const maxScore = total * 100;
-
-        const resultsArea = document.getElementById('resultsArea');
-        resultsArea.innerHTML = `
+        const medal = rank === 1 ? '#ffd700' : rank === 2 ? '#c0c0c0' : rank === 3 ? '#cd7f32' : '#fff';
+        const area = document.getElementById('resultsArea');
+        area.innerHTML = `
             <div class="card glass text-center" style="padding: 40px;">
                 <div style="font-size: 60px; margin-bottom: 10px;">🏆</div>
                 <h2 style="font-size: 2rem; margin-bottom: 5px;">Game Over!</h2>
                 <div style="margin: 20px 0;">
                     <h3 style="color: var(--text-secondary);">Your Score</h3>
                     <div style="font-size: 3rem; font-weight: 800; background: linear-gradient(135deg, #ffd89b, #c7e9fb); -webkit-background-clip: text; background-clip: text; color: transparent;">${myScore}</div>
-                    <div style="color: var(--text-secondary);">out of ${maxScore} possible</div>
                 </div>
                 <div style="margin: 20px 0;">
                     <h3 style="color: var(--text-secondary);">Your Position</h3>
-                    <div style="font-size: 2rem; font-weight: 700; color: ${rank === 1 ? '#ffd700' : rank === 2 ? '#c0c0c0' : rank === 3 ? '#cd7f32' : '#fff'};">#${rank} of ${players.length}</div>
+                    <div style="font-size: 2rem; font-weight: 700; color: ${medal};">#${rank} of ${players.length}</div>
                 </div>
                 <hr style="border: none; border-top: 1px solid rgba(255,255,255,0.1); margin: 24px 0;">
                 <h3 style="margin-bottom: 16px;">🏆 Final Leaderboard</h3>
                 <div style="max-height: 300px; overflow-y: auto;">
                     ${players.map((p, i) => `
-                        <div class="leaderboard-entry ${i === 0 ? 'top1' : ''}" 
-                             style="${i+1 === rank ? 'background: rgba(17, 153, 142, 0.15); border: 1px solid rgba(17, 153, 142, 0.3); font-weight: 700;' : ''}">
-                            <span>${i === 0 ? '👑' : i+1}. ${escapeHtml(p.name)} ${i+1 === rank ? '(You)' : ''}</span>
+                        <div class="leaderboard-entry ${i === 0 ? 'top1' : ''}"
+                             style="${i + 1 === rank ? 'background: rgba(17,153,142,0.15); border: 1px solid rgba(17,153,142,0.3); font-weight: 700;' : ''}">
+                            <span>${i === 0 ? '👑' : i + 1}. ${escapeHtml(p.name)} ${i + 1 === rank ? '(You)' : ''}</span>
                             <span>⭐ ${p.score}</span>
-                        </div>
-                    `).join('')}
+                        </div>`).join('')}
                 </div>
                 <button class="btn btn-primary mt-20" onclick="backToLanding()">🏠 Back to Home</button>
-            </div>
-        `;
+            </div>`;
         show('resultsArea');
         hide('quizArea');
-        setLoading(false);
     } catch (err) {
         console.error('Results error:', err);
+    } finally {
         setLoading(false);
     }
 }
 
-console.log('✅ Game player module loaded with fixes');
+console.log('✅ Game player module loaded');
