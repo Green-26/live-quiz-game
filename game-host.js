@@ -6,6 +6,10 @@ let currentPin = null;
 let isGameHost = false;
 let unsubQuestion = null;
 let unsubScore = null;
+let unsubAnswers = null;
+let unsubResult = null;
+let hostQuestions = [];   // full questions WITH answers (host only)
+let questionExpiry = {};  // qIndex -> expiry time (ms)
 
 function questionCardHtml(q, idx, total) {
     return `
@@ -42,11 +46,15 @@ async function createGame() {
             pin,
             status: 'waiting',
             currentIndex: -1,
-            questions: myQuestions,
+            questionCount: myQuestions.length,
             hostId: user.uid,
             createdAt: firebase.firestore.FieldValue.serverTimestamp(),
             waitingForNext: true
         });
+        // Answer key: readable ONLY by the host (see firestore.rules)
+        await gameRef.collection('private').doc('quiz').set({ questions: myQuestions });
+        hostQuestions = myQuestions.slice();
+        questionExpiry = {};
 
         currentGameRef = gameRef;
         isGameHost = true;
@@ -73,12 +81,12 @@ async function createGame() {
                 startBtn.disabled = true; startBtn.textContent = '✓ ACTIVE';
                 endBtn.disabled = false;
                 const idx = data.currentIndex;
-                const total = data.questions.length;
+                const total = data.questionCount;
                 const hasMore = idx + 1 < total;
                 nextBtn.disabled = !(data.waitingForNext && hasMore);
 
-                if (idx >= 0 && idx < total) {
-                    currentQDiv.innerHTML = questionCardHtml(data.questions[idx], idx, total);
+                if (idx >= 0 && idx < total && hostQuestions[idx]) {
+                    currentQDiv.innerHTML = questionCardHtml(hostQuestions[idx], idx, total);
                     if (data.waitingForNext) {
                         statusDiv.innerHTML = hasMore
                             ? `⏰ Time's up for Question ${idx + 1}! Click NEXT to continue.`
@@ -124,6 +132,7 @@ async function createGame() {
             document.getElementById('statTop').innerText = players.length ? (players[0].score || 0) : 0;
         });
 
+        startGrading();
         showToast(`Game created! PIN: ${pin}`, 'success');
     } catch (err) {
         showToast('Error: ' + err.message, 'error');
@@ -158,10 +167,14 @@ async function nextQuestion() {
             return;
         }
 
+        if (!hostQuestions.length) {
+            hostQuestions = (await currentGameRef.collection('private').doc('quiz').get()).data().questions;
+        }
+
         // FIX: use ?? (not ||) so index 0 is not treated as "no index"
         const nextIdx = (data.currentIndex ?? -1) + 1;
 
-        if (nextIdx >= data.questions.length) {
+        if (nextIdx >= data.questionCount) {
             await currentGameRef.update({
                 status: 'ended',
                 endedAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -182,19 +195,28 @@ async function nextQuestion() {
         });
 
         await activeRef.set({
-            question: data.questions[nextIdx],
+            question: stripAnswer(hostQuestions[nextIdx]),   // no correct answer sent to players
             startedAt: firebase.firestore.FieldValue.serverTimestamp(),
             expiresAt: firebase.firestore.Timestamp.fromDate(expiresAt),
             isActive: true,
             index: nextIdx,
+            qid: String(nextIdx),
             version: Date.now()
         });
 
         currentQuestionIndex = nextIdx;
+        questionExpiry[nextIdx] = expiresAt.getTime();
 
         // Close the question after 15 seconds
         questionTimerInterval = setTimeout(async () => {
             try {
+                // Reveal the correct answer only now that time is up
+                const rq = hostQuestions[nextIdx];
+                await currentGameRef.collection('reveals').doc(String(nextIdx)).set({
+                    index: nextIdx,
+                    correctText: String(getCorrectAnswerText(rq)),
+                    correct: rq.correct
+                });
                 await activeRef.update({
                     isActive: false,
                     stoppedAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -228,6 +250,59 @@ async function endGame() {
         showToast('Failed to end: ' + err.message, 'error');
     } finally {
         setLoading(false);
+    }
+}
+
+// ==================== SECURE GRADING (host only) ====================
+function stripAnswer(q) {
+    const { correct, ...safe } = q;
+    return safe;
+}
+
+function validateAnswer(q, a) {
+    if (q.type === 'mc') return a === q.correct;
+    if (q.type === 'tf') return String(a) === String(q.correct);
+    if (q.type === 'fb') return String(a).toLowerCase().trim() === String(q.correct).toLowerCase().trim();
+    if (q.type === 'num') return Math.abs(parseFloat(a) - q.correct) <= 0.01;
+    return false;
+}
+
+function calcPoints(q, timeLeft, correct) {
+    if (!correct) return 0;
+    const bonus = Math.floor((timeLeft / 15) * 50);
+    const mult = { easy: 1, medium: 1.5, hard: 2 };
+    return Math.floor((q.points + bonus) * (mult[q.difficulty] || 1));
+}
+
+function startGrading() {
+    if (unsubAnswers) unsubAnswers();
+    unsubAnswers = currentGameRef.collection('answers').onSnapshot((snap) => {
+        snap.docChanges().forEach(ch => { if (ch.type === 'added') gradeAnswer(ch.doc); });
+    });
+}
+
+async function gradeAnswer(docSnap) {
+    const a = docSnap.data({ serverTimestamps: 'estimate' });
+    const idx = Number(a.qid);
+    const q = hostQuestions[idx];
+    if (!q) return;
+
+    const isCorrect = validateAnswer(q, a.answer);
+    const submitted = a.submittedAt ? a.submittedAt.toMillis() : Date.now();
+    const expires = questionExpiry[idx] || submitted;
+    const timeLeft = Math.min(15, Math.max(0, (expires - submitted) / 1000));
+    const points = calcPoints(q, timeLeft, isCorrect);
+
+    const resRef = currentGameRef.collection('results').doc(docSnap.id);
+    const playerRef = currentGameRef.collection('players').doc(a.uid);
+    try {
+        await db.runTransaction(async (tx) => {
+            if ((await tx.get(resRef)).exists) return;   // never grade twice
+            tx.set(resRef, { uid: a.uid, qid: a.qid, correct: isCorrect, points });
+            if (points) tx.update(playerRef, { score: firebase.firestore.FieldValue.increment(points) });
+        });
+    } catch (e) {
+        console.error('Grading error:', e);
     }
 }
 
